@@ -1,4 +1,6 @@
-import { google } from "googleapis";
+// Only the Gmail part: the full "googleapis" package loads every Google service
+// and takes about 100 MB of memory.
+import google from "@googleapis/gmail";
 import { convert } from "html-to-text";
 
 export const GMAIL_SCOPES = ["https://www.googleapis.com/auth/gmail.readonly"];

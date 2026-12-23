@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { google } from "googleapis";
+import google from "@googleapis/gmail";
 import { listChanges } from "../utils/gmail.js";
 
 // A fake Gmail that answers history.list with the given pages.
