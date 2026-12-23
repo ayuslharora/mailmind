@@ -1,6 +1,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { chunksOf, headerOf } from "../utils/indexMessages.js";
+import Chunk from "../models/chunk.model.js";
+import Message from "../models/message.model.js";
+import { getEmbeddings } from "../utils/embeddings.js";
+import { chunksOf, headerOf, indexMissing } from "../utils/indexMessages.js";
+import { clearStop, requestStop } from "../utils/stopSync.js";
 
 const message = {
   from: '"Prof Rao" <rao@college.example.edu>',
@@ -29,4 +33,49 @@ test("the date is the day in India", () => {
 
 test("an email with no body is still searchable by its header", async () => {
   assert.deepEqual(await chunksOf({ ...message, body: "  " }), [headerOf(message)]);
+});
+
+// A fake inbox of `count` emails with nothing indexed yet. `embed` can fail.
+function fakeInbox(t, count, embed = () => {}) {
+  process.env.CLOUDFLARE_API_TOKEN ??= "test";
+  const emails = new Map(
+    Array.from({ length: count }, (_, i) => [`m${i}`, { ...message, gmailId: `m${i}`, threadId: `t${i}` }]),
+  );
+  const saved = new Set();
+  const sizes = [];
+  t.mock.method(Message, "distinct", async () => [...emails.keys()]);
+  t.mock.method(Message, "find", async ({ gmailId }) => gmailId.$in.map((id) => emails.get(id)));
+  t.mock.method(Chunk, "distinct", async () => [...saved]);
+  t.mock.method(Chunk, "deleteMany", async () => {});
+  t.mock.method(Chunk, "insertMany", async (rows) => rows.forEach((row) => saved.add(row.gmailId)));
+  t.mock.method(getEmbeddings(), "embedDocuments", async (texts) => {
+    sizes.push(texts.length);
+    embed(sizes.length);
+    return texts.map(() => [0]);
+  });
+  return { saved, sizes };
+}
+
+test("a large inbox is indexed a few emails at a time, not all in memory at once", async (t) => {
+  const { saved, sizes } = fakeInbox(t, 95);
+  assert.equal(await indexMissing("u1"), 95);
+  assert.equal(saved.size, 95);
+  assert.ok(Math.max(...sizes) <= 20);
+});
+
+test("a failure keeps what was already indexed, and the next run carries on", async (t) => {
+  const { saved } = fakeInbox(t, 60, (call) => {
+    if (call === 3) throw new Error("embedding failed");
+  });
+  await assert.rejects(indexMissing("u1"), /embedding failed/);
+  assert.equal(saved.size, 40);
+  assert.equal(await indexMissing("u1"), 20);
+  assert.equal(saved.size, 60);
+});
+
+test("indexing stops part-way when the user deletes their data", async (t) => {
+  t.after(() => clearStop("u2"));
+  const { saved } = fakeInbox(t, 60, () => requestStop("u2"));
+  await indexMissing("u2");
+  assert.ok(saved.size <= 20);
 });

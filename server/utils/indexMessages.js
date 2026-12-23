@@ -3,7 +3,12 @@ import { RecursiveCharacterTextSplitter } from "@langchain/textsplitters";
 import Chunk from "../models/chunk.model.js";
 import Message from "../models/message.model.js";
 import { EMBEDDING_MODEL, getEmbeddings } from "./embeddings.js";
+import { stopRequested } from "./stopSync.js";
 import { senderAddress } from "./today.js";
+
+// Emails indexed at once. Each piece of text gets a vector of 1,024 numbers,
+// so a whole inbox in one go does not fit in the server's memory.
+const BATCH_SIZE = 20;
 
 const splitter = new RecursiveCharacterTextSplitter({ chunkSize: 800, chunkOverlap: 100 });
 
@@ -24,9 +29,18 @@ export async function chunksOf(message) {
 }
 
 // Indexes the given messages, replacing any chunks they already have (used
-// again when a message is re-stored strictly).
+// again when a message is re-stored strictly). Every batch is saved before the
+// next one starts, so a failure or restart does not lose the ones before it.
 export async function indexMessages(userId, gmailIds) {
-  if (gmailIds.length === 0) return 0;
+  let count = 0;
+  for (let i = 0; i < gmailIds.length; i += BATCH_SIZE) {
+    if (stopRequested(userId)) break;
+    count += await indexBatch(userId, gmailIds.slice(i, i + BATCH_SIZE));
+  }
+  return count;
+}
+
+async function indexBatch(userId, gmailIds) {
   const messages = await Message.find({ userId, gmailId: { $in: gmailIds } });
 
   const rows = [];
@@ -39,6 +53,8 @@ export async function indexMessages(userId, gmailIds) {
   if (rows.length === 0) return 0;
 
   const vectors = await getEmbeddings().embedDocuments(rows.map((row) => row.text));
+  // "Delete all my data" may have come in while waiting for the vectors.
+  if (stopRequested(userId)) return 0;
   await Chunk.deleteMany({ userId, gmailId: { $in: gmailIds } });
   await Chunk.insertMany(rows.map((row, i) => ({ ...row, embedding: vectors[i], embeddingModel: EMBEDDING_MODEL })));
   return rows.length;
